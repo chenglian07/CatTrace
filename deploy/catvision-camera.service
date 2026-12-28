@@ -8,12 +8,13 @@ WorkingDirectory=%h/catvision
 Environment=PYTHONUNBUFFERED=1
 # --source usb：picamera2 走 UVC 只能拿到灰度二维数组，OpenCV MJPG 才是彩色
 # --detector yolo：先用 YOLOv8n 框猫，再按框裁出来判剪耳（不加则沿用整帧判断）
-# --detector-model yolov8n.onnx：640 输入的 cater 导出权重，输入尺寸由 ONNX 自动推断
+# --detector-model yolov8n_320.onnx：320 输入同权重重导出；Pi 4B 实测 0.30s/帧（640 版 1.14s），
+#   16 张真实猫图召回 14 张（640 版 13 张）、无猫帧不误检，整帧「有猫」耗时 1.85s → 约 0.8s
 # --earnotch-model tnr_best.onnx：cater 裁剪版剪耳模型（同名 .json 记录预处理/类别下标）
 # --no-tta：该权重验证时未用水平翻转 TTA，且省一半剪耳推理耗时
 # --color-model color_best.onnx：cater 花色 7 分类，有猫时给出花色与置信度
-# --threads 2：两级推理给 Chromium 留出核心；--stream-fps 8 与推理帧率解耦
-ExecStart=%h/venvs/catvision/bin/python scripts/pi_phone_demo.py --source usb --rotate 180 --port 8000 --fps 1 --stream-fps 8 --threads 2 --earnotch auto --earnotch-model models/tnr_best.onnx --no-tta --detector yolo --detector-model models/yolov8n.onnx --color-model models/color_best.onnx
+# --threads 2：两级推理给 Chromium 留出核心；--stream-fps 24 --stream-quality 60 --stream-scale 0.75 与推理帧率解耦
+ExecStart=%h/venvs/catvision/bin/python scripts/pi_phone_demo.py --source usb --rotate 0 --port 8000 --fps 1 --stream-fps 24 --stream-quality 60 --stream-scale 0.75 --threads 2 --earnotch auto --earnotch-model models/tnr_best.onnx --no-tta --detector yolo --detector-model models/yolov8n_320.onnx --color-model models/color_best.onnx --gallery models/cat_gallery.json --wb-temp 4000
 Restart=always
 RestartSec=5
 

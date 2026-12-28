@@ -49,6 +49,7 @@ import time
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -70,6 +71,11 @@ STATE = {
     "notched": None,
     "color": None,
     "p_color": None,
+    "identity": None,
+    "cloud": None,
+    "roi": None,
+    "bbox": None,       # 当前猫框 [x, y, w, h]，原图像素坐标；供直播页在画面上叠加识别框
+    "frame_size": None, # 原图尺寸 [w, h]，直播页据此把框映射到缩放/裁切后的画面
     "ear_enabled": False,
     "history": deque(maxlen=30),
     "jpeg": b"",
@@ -82,6 +88,147 @@ STATE = {
 # 采集线程发布新帧后唤醒所有直播连接；直播连接只在这一帧真正到达时写出，
 # 不用固定轮询，画面不会被消费慢的连接拖慢。Condition 复用 STATE_LOCK。
 FRAME_READY = threading.Condition(STATE_LOCK)
+
+# 云端视觉复核（--cloud deepseek）：vision 为 DeepSeekVision 实例；candidates/refs 启动时填一次
+CLOUD = {"vision": None, "candidates": [], "refs": []}
+
+# 猫档案库（--gallery models/cat_gallery.json）：网页「登记建档」把当前猫 ROI 追加进库
+# sample_count：建档连续采样帧数（默认 3 帧取均值，比单帧更稳）；pending：正在采样的那只猫
+GALLERY = {"gallery": None, "lock": threading.Lock(), "last": None, "pending": None, "samples": 3}
+REGISTER_COND = threading.Condition()
+REGISTER_TIMEOUT = 35.0  # 推理约 3s/帧，3 帧 + 保存留足余量
+
+# 识别历史（--history data/cat_history.json）：同一只猫冷却期内只记一次到访
+HISTORY = {"history": None}
+
+# 花色英文类别 -> 页面/档案里的中文花色
+COLOR_CN = {
+    "Bicolor": "双色", "Calico": "三花", "Colorpoint": "重点色",
+    "Mix": "混色", "Orange": "橘色", "Solid": "纯色", "Tabby": "狸花",
+}
+
+
+def refresh_cloud_refs(gallery) -> None:
+    """档案库变化后（新建档）同步云端复核用的候选名单与参考照，避免云端还按旧档案比。"""
+    CLOUD["candidates"] = [
+        {"name": e.get("name", ""), "color": e.get("color", "")} for e in gallery.entries
+    ]
+    refs = gallery.ref_images()
+    CLOUD["refs"] = refs if len(refs) == len(CLOUD["candidates"]) else []
+
+
+def record_visit(identity: dict | None, verdict: str | None) -> None:
+    """有档案结论的猫到访写入历史；同一只猫冷却期内由 CatHistory.record 去重。"""
+    hist = HISTORY.get("history")
+    if hist is None or not identity:
+        return
+    try:
+        ev = hist.record(
+            name=identity.get("name"),
+            cat_id=identity.get("cat_id"),
+            similarity=identity.get("similarity"),
+            color=identity.get("color")
+            or COLOR_CN.get(str(identity.get("color_label") or ""), ""),
+            notched=verdict if verdict in ("notched", "intact") else None,
+            decision=str(identity.get("decision") or "unknown"),
+        )
+    except Exception as exc:
+        log(f"识别历史写入失败：{exc}")
+        return
+    if ev:
+        log(f"到访记录：{ev['time']} {ev['name']} ({ev['decision']} sim={ev.get('similarity')})")
+
+
+def register_progress() -> dict | None:
+    """当前是否有进行中的建档采样（给 /stats 和网页显示进度）。"""
+    with REGISTER_COND:
+        p = GALLERY.get("pending")
+        if not p or p.get("done"):
+            return None
+        return {
+            "name": p.get("name", ""),
+            "progress": min(len(p.get("rois", [])), p.get("target", 0)),
+            "target": p.get("target", 0),
+            "stage": p.get("stage", "collecting"),
+        }
+
+
+def collect_register_sample(roi) -> None:
+    """推理线程每来一帧「猫」就调用：把 ROI 追加到正在进行的建档采样，够数后落库。"""
+    ready = False
+    with REGISTER_COND:
+        p = GALLERY.get("pending")
+        if not p or p.get("done") or p.get("stage") != "collecting":
+            return
+        p["rois"].append(roi.copy() if hasattr(roi, "copy") else roi)
+        REGISTER_COND.notify_all()
+        ready = len(p["rois"]) >= p["target"]
+    if ready:
+        _finalize_pending()
+
+
+def _finalize_pending() -> None:
+    """采样够数：锁外做特征均值 + 落盘，完成后唤醒等待中的 HTTP 请求。"""
+    with REGISTER_COND:
+        p = GALLERY.get("pending")
+        gallery = GALLERY.get("gallery")
+        if not p or p.get("done") or p.get("stage") != "collecting":
+            return
+        p["stage"] = "saving"
+        p["progress"] = min(len(p.get("rois", [])), p.get("target", 0))
+        rois = list(p["rois"][: p["target"]])
+        name = p["name"]
+        color_cn = p.get("color", "")
+        REGISTER_COND.notify_all()
+    try:
+        if gallery is None:
+            raise RuntimeError("档案库未启用")
+        with GALLERY["lock"]:
+            used = [int(e.get("cat_id") or 0) for e in gallery.entries]
+            new_id = max(used + [0]) + 1
+            entry = gallery.add_images(
+                new_id, name, rois, meta={"color": color_cn}, ref_image=None
+            )
+            refresh_cloud_refs(gallery)
+            last = {
+                "cat_id": int(entry["cat_id"]),
+                "name": entry["name"],
+                "ts": round(time.time() - STATE["started"], 1),
+            }
+            GALLERY["last"] = last
+            try:
+                new_ident = gallery.match(rois[-1])
+            except Exception:
+                new_ident = None
+            total = len(gallery.entries)
+        with REGISTER_COND:
+            p["done"] = True
+            p["stage"] = "done"
+            p["result"] = {
+                "cat": {
+                    "cat_id": int(entry["cat_id"]),
+                    "name": entry["name"],
+                    "color": color_cn,
+                    "samples": int(entry.get("samples", len(rois))),
+                },
+                "identity": new_ident,
+                "gallery_total": total,
+            }
+            p["error"] = None
+        with STATE_LOCK:
+            if new_ident:
+                STATE["identity"] = new_ident
+            STATE["registered"] = dict(last)
+        log(f"网页建档 #{entry['cat_id']} {name} color={color_cn} frames={len(rois)}")
+    except Exception as exc:
+        log(f"建档失败：{exc}")
+        with REGISTER_COND:
+            p["done"] = True
+            p["stage"] = "failed"
+            p["error"] = f"建档失败：{exc}"[:200]
+    finally:
+        with REGISTER_COND:
+            REGISTER_COND.notify_all()
 
 
 def log(msg: str) -> None:
@@ -197,10 +344,14 @@ def annotate(
     color: str | None = None,
     p_color: float | None = None,
     boxes: list | None = None,
+    identity: dict | None = None,
+    cloud: str | None = None,
 ) -> Image.Image:
     """顶部大字判定 + 右侧概率条；剪耳可用时显示绝育结论和 p_notch。
 
     ``boxes`` 传 YOLO 的检测框时会把每只猫都框出来。
+    ``identity`` 传 CatGallery.match() 结果时在顶部显示已建档猫名与相似度。
+    ``cloud`` 传云端复核的一句话摘要（见 cloud_hud_text）时画在画面左下角。
     """
     img = Image.fromarray(rgb)
     # 灰度帧（USB 摄像头经 picamera2 会吐二维数组）必须先转 RGB，
@@ -214,8 +365,12 @@ def annotate(
     texts = VERDICT_TEXT["zh" if has_cjk_font() else "en"]
 
     key = verdict or ("cat" if label == "cat" else "nocat")
-    color = VERDICT_COLOR.get(key, (231, 76, 60))
+    verdict_color = VERDICT_COLOR.get(key, (231, 76, 60))
     text = texts.get(key, texts["nocat"])
+    if identity and identity.get("name"):
+        text += f" · {identity['name']} {identity['similarity']:.2f}"
+    elif identity and identity.get("decision") == "unknown":
+        text += " · 未知猫"
 
     # YOLO 的检测框：((x, y, w, h), score)
     for box, score in boxes or []:
@@ -228,10 +383,12 @@ def annotate(
 
     # 顶部条
     draw.rectangle([0, 0, w, int(h * 0.16)], fill=(0, 0, 0, 170))
-    draw.text((12, int(h * 0.02)), text, font=font, fill=color + (255,))
+    draw.text((12, int(h * 0.02)), text, font=font, fill=verdict_color + (255,))
     second = []
     if color:
         second.append(f"color={color}" + (f" {p_color:.2f}" if p_color is not None else ""))
+    if identity and identity.get("decision"):
+        second.append(f"id={identity['decision']}")
     if p_notch is not None:
         second.append(f"p_notch={p_notch:.3f}")
     second.append(f"p_cat={p_cat:.3f}")
@@ -246,7 +403,7 @@ def annotate(
     draw.rectangle([bx, top, bx + bar_w, bottom], fill=(0, 0, 0, 120))
     value = p_notch if p_notch is not None else p_cat
     fill_h = int((bottom - top) * max(0.0, min(1.0, value)))
-    draw.rectangle([bx, bottom - fill_h, bx + bar_w, bottom], fill=color + (255,))
+    draw.rectangle([bx, bottom - fill_h, bx + bar_w, bottom], fill=verdict_color + (255,))
 
     if p_notch is not None:
         thr_line, band = notch_threshold, notch_band
@@ -258,13 +415,49 @@ def annotate(
         draw.rectangle([bx, band_top, bx + bar_w, band_bottom], fill=(255, 255, 255, 40))
     mid = bottom - int((bottom - top) * max(0.0, min(1.0, thr_line)))
     draw.line([bx - 6, mid, bx + bar_w + 2, mid], fill=(255, 255, 255, 200), width=2)
+
+    # 左下角：云端复核结论（--cloud deepseek 时才出现）
+    if cloud:
+        tag = get_font(max(12, h // 30), cjk=True)
+        tw = draw.textlength(cloud, font=tag)
+        ty = h - max(26, h // 15)
+        draw.rectangle([0, ty - 4, min(w, tw + 24), ty + max(20, h // 19)], fill=(0, 0, 0, 150))
+        draw.text((10, ty), cloud, font=tag, fill=(147, 197, 253, 255))
     return img
+
+
+def cloud_hud_text(cloud: dict | None) -> str | None:
+    """把 STATE['cloud'] 压成一行 HUD 文案；没有结果时返回 None 不画。"""
+    if not cloud:
+        return None
+    if not cloud.get("ok"):
+        return "云端：暂不可用"
+    ident = cloud.get("identity")
+    conf = cloud.get("confidence")
+    if ident in (None, "", "none", "unclear"):
+        who = "不在档案" if ident == "none" else "不确定"
+    else:
+        who = str(ident)
+    tail = f" {conf:.2f}" if isinstance(conf, (int, float)) else ""
+    desc = (cloud.get("description") or "").strip()
+    if len(desc) > 18:
+        desc = desc[:18] + "…"
+    return f"云端复核：{who}{tail}" + (f" ｜ {desc}" if desc else "")
 
 
 def encode(img: Image.Image, quality: int = 80) -> bytes:
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=quality)
     return buf.getvalue()
+
+
+def _cpu_temp_c() -> float | None:
+    """读取树莓派 CPU 温度（°C），读不到返回 None（非树莓派/容器环境）。"""
+    try:
+        raw = Path("/sys/class/thermal/thermal_zone0/temp").read_text(encoding="utf-8").strip()
+        return round(int(raw) / 1000.0, 1)
+    except Exception:
+        return None
 
 
 def _find_uvc_index() -> int | None:
@@ -284,6 +477,34 @@ def _find_uvc_index() -> int | None:
         if "usb" in name and "camera" in name:
             return int(node.name.replace("video", ""))
     return None
+
+
+def _lock_white_balance(dev_idx: int, kelvin: int) -> None:
+    """锁定摄像头白平衡色温。
+
+    自动白平衡在室内混合光下会来回漂移（实测同一场景 5 秒内 R-B 从 -8 漂到 +7），
+    画面整片偏紫或偏黄；演示录制时锁死更稳定。UVC 控件量程 300~600（单位 10K），
+    现场实测 4000K 左右白色物体最中性。依赖 v4l2-ctl，缺失/失败只记日志不影响识别。
+    """
+    import subprocess
+
+    dev = f"/dev/video{dev_idx}"
+    raw = max(300, min(600, int(round(kelvin / 10.0))))
+    try:
+        subprocess.run(
+            ["v4l2-ctl", "-d", dev, "-c", "white_balance_automatic=0"],
+            check=False, capture_output=True, timeout=3,
+        )
+        res = subprocess.run(
+            ["v4l2-ctl", "-d", dev, "-c", f"white_balance_temperature={raw}"],
+            check=False, capture_output=True, timeout=3,
+        )
+        if res.returncode == 0:
+            log(f"白平衡已锁定 {kelvin}K（避免自动白平衡漂移导致画面偏紫/偏黄）")
+        else:
+            log(f"白平衡锁定失败，保持自动：{(res.stderr or b'').decode('utf-8', 'ignore').strip()[:120]}")
+    except Exception as exc:
+        log(f"白平衡锁定跳过：{exc}")
 
 
 def _open_usb(args):
@@ -323,6 +544,8 @@ def _open_usb(args):
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
     cap.set(cv2.CAP_PROP_FPS, max(args.stream_fps, 10.0))
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # 只留最新一帧，避免读到的越来越旧
+    if args.wb_temp:
+        _lock_white_balance(used, args.wb_temp)
     log(f"USB 摄像头已启动 /dev/video{used} {args.width}x{args.height} MJPG")
 
     def frame():
@@ -409,7 +632,13 @@ def capture_frames(args, frame_fn) -> None:
         elif args.rotate == 270:
             rgb = np.rot90(rgb, k=1)
 
-        jpg = encode(Image.fromarray(rgb), quality=args.jpeg_quality)
+        stream_img = Image.fromarray(rgb)
+        if args.stream_scale and args.stream_scale != 1.0:
+            # 直播流单独缩放/降质：WiFi 带宽有限时用小帧换流畅，快照仍用原分辨率
+            sw = max(64, int(round(stream_img.width * args.stream_scale)))
+            sh = max(48, int(round(stream_img.height * args.stream_scale)))
+            stream_img = stream_img.resize((sw, sh), Image.BILINEAR)
+        jpg = encode(stream_img, quality=args.stream_quality or args.jpeg_quality)
 
         now = time.perf_counter()
         dt = now - last
@@ -430,11 +659,14 @@ def capture_frames(args, frame_fn) -> None:
             time.sleep(wait)  # 按 --stream-fps 限速，同时保证 libcamera 有人 dequeue
 
 
-def infer_loop(args, clf, notch, detector=None, color_clf=None) -> None:
+def infer_loop(args, clf, notch, detector=None, color_clf=None, gallery=None) -> None:
     fps_smooth = 0.0
     last = time.perf_counter()
     last_seq = 0
     while True:
+        # 限速按「整轮」计时：从取帧到本帧处理完都算进 --fps 的预算，
+        # 否则推理耗时会被加到周期上（--fps 1 + 0.3s 推理实际只有 0.77Hz）
+        iter_start = time.perf_counter()
         with FRAME_READY:
             rgb = LATEST["rgb"]
             seq = LATEST["seq"]
@@ -451,12 +683,16 @@ def infer_loop(args, clf, notch, detector=None, color_clf=None) -> None:
                 detections = detector.detect(rgb, packet_id=f"live-{seq}")
                 boxes = [(tuple(d.bbox), d.det_score) for d in detections]
 
+            cat_bbox = None
             if detections:
                 # 有猫：按得分最高的那只裁出来再判，比整帧判断少受背景干扰
                 best = max(detections, key=lambda d: d.det_score)
                 roi = crop_detection(rgb, best)
                 p_cat = float(clf.predict_proba(roi)[0])
                 label = "cat" if p_cat >= args.threshold else "notcat"
+                if label == "cat":
+                    # 检测器 bbox 是 [x, y, w, h]（左上角 + 宽高），原图坐标
+                    cat_bbox = [int(round(float(v))) for v in best.bbox]
             elif detector is not None:
                 # YOLO 说没猫：分类器和剪耳都不用跑，省一半算力
                 roi = None
@@ -483,6 +719,12 @@ def infer_loop(args, clf, notch, detector=None, color_clf=None) -> None:
                     color, p_color, _ = color_clf.predict(roi)
                 except Exception as exc:
                     log(f"花色推理失败，跳过本帧：{exc}")
+            identity = None
+            if label == "cat" and gallery is not None and roi is not None:
+                try:
+                    identity = gallery.match(roi)
+                except Exception as exc:
+                    log(f"猫档案比对失败，跳过本帧：{exc}")
             luma = float(rgb.mean())
 
             now = time.perf_counter()
@@ -503,6 +745,8 @@ def infer_loop(args, clf, notch, detector=None, color_clf=None) -> None:
                 color=color,
                 p_color=p_color,
                 boxes=boxes,
+                identity=identity,
+                cloud=cloud_hud_text(STATE.get("cloud")),
             )
             jpg = encode(img)
 
@@ -518,6 +762,10 @@ def infer_loop(args, clf, notch, detector=None, color_clf=None) -> None:
                 STATE["notched"] = None if verdict in (None, "uncertain") else verdict == "notched"
                 STATE["color"] = color
                 STATE["p_color"] = round(p_color, 4) if p_color is not None else None
+                STATE["identity"] = identity
+                STATE["roi"] = roi if label == "cat" else None
+                STATE["bbox"] = cat_bbox
+                STATE["frame_size"] = [int(w), int(h)]
                 STATE["verdict"] = verdict or ("nocat" if label != "cat" else "cat")
                 STATE["history"].appendleft(
                     {
@@ -526,19 +774,69 @@ def infer_loop(args, clf, notch, detector=None, color_clf=None) -> None:
                         "p_cat": round(p_cat, 4),
                         "verdict": STATE["verdict"],
                         "p_notch": round(p_notch, 4) if p_notch is not None else None,
+                        "cat_name": (identity or {}).get("name"),
+                        "similarity": (identity or {}).get("similarity"),
                     }
                 )
                 # 唤醒挂着的 ?annotated=1 连接
                 FRAME_READY.notify_all()
 
+            # 正在网页建档采样时：每个新猫帧都追加一张 ROI，集满 N 帧后取均值落库
+            if label == "cat" and roi is not None:
+                collect_register_sample(roi)
+
+            # 识别历史：同一只猫冷却期内只记一次到访（去重在 record 里做）
+            if label == "cat":
+                record_visit(identity, verdict)
+
             if STATE["frames"] % 10 == 0:
                 extra = f" {verdict} p_notch={p_notch:.3f}" if p_notch is not None else ""
                 log(f"#{STATE['frames']:4d} {label:6s} p_cat={p_cat:.4f}{extra} {fps_smooth:.1f} FPS")
 
-            time.sleep(max(0.0, args.interval - (time.perf_counter() - now)))
+            time.sleep(max(0.0, args.interval - (time.perf_counter() - iter_start)))
         except Exception as exc:  # 单帧异常别让推理线程退出
             log(f"单帧处理失败：{exc}")
             time.sleep(0.2)
+
+
+def cloud_loop(vision, interval: float) -> None:
+    """后台低频云端复核：只在当前帧判为猫时调用 DeepSeek，结果写入 STATE['cloud']。
+
+    单独线程、不占推理循环：云端一次 1.5~6s，不能拖慢本地 3s/帧的节奏；
+    没有猫就把结果清空，避免画面切走后还挂着上一只猫的云端结论。
+    """
+    while True:
+        time.sleep(max(1.0, interval))
+        with STATE_LOCK:
+            label = STATE["label"]
+            roi = STATE.get("roi")
+            ident = STATE["identity"]
+        if label != "cat" or roi is None:
+            with STATE_LOCK:
+                if STATE.get("cloud") is not None:
+                    STATE["cloud"] = None
+            continue
+        try:
+            res = vision.analyze_cat(
+                roi, candidates=CLOUD["candidates"] or None, refs=CLOUD["refs"] or None
+            )
+        except Exception as exc:  # 断网/超时 fail-closed：只记录错误，不碰本地判定
+            with STATE_LOCK:
+                STATE["cloud"] = {"ok": False, "error": str(exc)[:200], "ts": round(time.time() - STATE["started"], 1)}
+            log(f"云端复核失败：{exc}")
+            continue
+        res["ts"] = round(time.time() - STATE["started"], 1)
+        res["local"] = {
+            "name": (ident or {}).get("name"),
+            "similarity": (ident or {}).get("similarity"),
+            "decision": (ident or {}).get("decision"),
+        }
+        with STATE_LOCK:
+            STATE["cloud"] = res
+        log(
+            f"云端复核：{res.get('identity')} conf={res.get('confidence')} "
+            f"{res.get('latency_ms')}ms ｜ {res.get('description', '')}"
+        )
 
 
 def stall_watchdog(timeout: float) -> None:
@@ -592,12 +890,33 @@ PAGE = """<!doctype html><html lang="zh"><head><meta charset="utf-8">
  .uncertain{color:#95a5a6;font-weight:600}
  button{background:#2f6fed;color:#fff;border:0;padding:8px 14px;border-radius:8px;cursor:pointer}
  .hint{font-size:12px;color:#8b93a7;padding:0 16px 16px;line-height:1.6}
- .warn{display:none}
- .warn.on{display:block;margin:0 16px 12px;padding:10px 14px;border-radius:8px;
+.warn{display:none}
+.warn.on{display:block;margin:0 16px 12px;padding:10px 14px;border-radius:8px;
           background:#4a1d1d;border:1px solid #a33;color:#ffd9d9;font-size:13px}
+.cloudbox{display:none;margin:0 16px 12px;padding:10px 14px;border-radius:8px;
+          background:#16233d;border:1px solid #2f6fed;color:#dbe6ff;font-size:13px;line-height:1.6}
+.cloudbox.on{display:block}
+.regbox{display:none;margin:0 16px 12px;padding:10px 14px;border-radius:8px;
+        background:#17301f;border:1px solid #2fa860;color:#d9ffe6;font-size:13px;
+        align-items:center;gap:8px;flex-wrap:wrap}
+.regbox.on{display:flex}
+.regbox input{padding:6px 10px;border-radius:6px;border:1px solid #2fa860;
+              background:#0e1f15;color:#fff;font-size:13px;min-width:180px}
+.regbox button{padding:6px 12px;border-radius:6px;border:0;background:#2fa860;color:#fff;
+               font-size:13px;cursor:pointer}
+.regbox button:disabled{opacity:.6;cursor:default}
+#regMsg{opacity:.95}
+.histwrap{margin:0 16px 16px;padding:12px 14px;border-radius:10px;background:#101827;
+          border:1px solid #24324d;color:#dbe6ff;font-size:13px}
+.histwrap h3{margin:0 0 6px;font-size:14px;color:#fff}
+.histwrap .sum{margin-bottom:8px;color:#9fd4ff}
+.histwrap table{width:100%;border-collapse:collapse}
+.histwrap td{padding:4px 6px;border-bottom:1px solid #1c2940;font-size:12px;white-space:nowrap}
+.histwrap td.nm{color:#ffd479;font-weight:600}
+.histwrap td.dim{color:#8fa3c4}
  /* kiosk：只留全屏画面，给树莓派桌面快捷方式 / Chromium --kiosk 用 */
  body.kiosk{overflow:hidden;background:#000;cursor:none}
- body.kiosk header,body.kiosk .right,body.kiosk .hint,body.kiosk #warn{display:none}
+ body.kiosk header,body.kiosk .right,body.kiosk .hint,body.kiosk #warn,body.kiosk .cloudbox,body.kiosk .regbox,body.kiosk .histwrap{display:none}
  body.kiosk .wrap{padding:0;gap:0;display:block}
  body.kiosk .left{min-width:0}
  body.kiosk img{width:100vw;height:100vh;object-fit:contain;border-radius:0}
@@ -611,18 +930,34 @@ PAGE = """<!doctype html><html lang="zh"><head><meta charset="utf-8">
   <span class="pill">判定：<span id="lab">--</span></span>
   <span class="pill" id="neuPill" style="display:none">绝育：<span id="neu">--</span></span>
   <span class="pill" id="colorPill" style="display:none">花色：<span id="color">--</span></span>
+  <span class="pill" id="idPill" style="display:none">猫档案：<span id="catName">--</span> <span id="sim">--</span></span>
+  <span class="pill" id="cloudPill" style="display:none">云端复核：<span id="cloudTxt">--</span></span>
   <span class="pill">p_cat：<span id="p">--</span></span>
   <span class="pill"><span id="fps">--</span> FPS</span>
   <span class="pill">帧数 <span id="n">0</span></span>
   <span class="pill">画面亮度 <span id="lum">--</span></span>
   <span class="pill" id="link">●</span>
   <button onclick="snap()">保存快照</button>
+  <button id="cloudBtn" onclick="cloudNow()">云端复核</button>
+  <button id="regBtn" onclick="openReg()">登记建档</button>
 </header>
 <div id="warn"></div>
+<div id="cloudBox" class="cloudbox"></div>
+<div id="regBox" class="regbox">
+  <span>🪪 把画面里这只猫登记为新档案：</span>
+  <input id="regName" maxlength="20" placeholder="名字，如 小白" autocomplete="off">
+  <button id="regSave" onclick="registerCat()">保存档案</button>
+  <span id="regMsg"></span>
+</div>
 <div id="kstatus"></div>
 <div class="wrap">
   <div class="left"><img id="s" alt="等待画面…"></div>
   <div class="right"><table id="hist"></table></div>
+</div>
+<div class="histwrap" id="histWrap">
+  <h3>📋 识别历史（今日到访）</h3>
+  <div class="sum" id="histToday">加载中…</div>
+  <table><tbody id="histEvents"></tbody></table>
 </div>
 <div class="hint">
  判定分两级：先看画面里有没有猫，有猫再判剪耳（绝育）状态。
@@ -722,6 +1057,64 @@ async function refresh(){
       }
     }
 
+    const idPill = document.getElementById('idPill');
+    if (idPill) {
+      const ident = d.identity;
+      if (ident && ident.decision) {
+        idPill.style.display = '';
+        const dec = {matched: '已匹配', ambiguous: '待确认', unknown: '未建档'}[ident.decision] || ident.decision;
+        document.getElementById('catName').textContent =
+          ident.name ? (ident.name + (ident.nickname ? '（' + ident.nickname + '）' : '')) : dec;
+        document.getElementById('sim').textContent =
+          ident.similarity != null ? '相似度 ' + Number(ident.similarity).toFixed(2) + ' · ' + dec
+          : (ident.color_label ? '花色 ' + ident.color_label : dec);
+      } else {
+        idPill.style.display = 'none';
+      }
+    }
+
+    // 识别到猫但不在档案里（unknown / ambiguous）自动弹出建档框；点头部按钮也可手动打开
+    const regBox = document.getElementById('regBox');
+    if (regBox) {
+      const ident0 = d.identity;
+      const needReg = d.label === 'cat' && ident0 &&
+        (ident0.decision === 'unknown' || ident0.decision === 'ambiguous');
+      if (needReg || (d.label === 'cat' && regPinned)) regBox.classList.add('on');
+      else regBox.classList.remove('on');
+    }
+    // 建档采样进行中：显示已采帧数（推理约 3s 一帧，3 帧约 6~8 秒）
+    if (d.register) {
+      const regMsgNow = document.getElementById('regMsg');
+      if (regMsgNow) {
+        regMsgNow.textContent = d.register.stage === 'saving'
+          ? '正在计算特征并保存档案…'
+          : '采样中 ' + d.register.progress + '/' + d.register.target + ' 帧（保持猫在画面里别动）…';
+      }
+    }
+
+    const cloudPill = document.getElementById('cloudPill');
+    const cloudBox = document.getElementById('cloudBox');
+    const c = d.cloud;
+    if (cloudPill) {
+      if (c && c.ok) {
+        cloudPill.style.display = '';
+        const who = (c.identity === 'none') ? '不在档案'
+          : (c.identity === 'unclear' || !c.identity) ? '不确定' : c.identity;
+        document.getElementById('cloudTxt').textContent =
+          who + (c.confidence != null ? ' ' + Number(c.confidence).toFixed(2) : '');
+        cloudBox.className = 'cloudbox on';
+        cloudBox.textContent = '☁ 云端复核（' + (c.latency_ms ? (c.latency_ms / 1000).toFixed(1) + 's' : '')
+          + '）：' + (c.description || '') + (c.reason ? ' ｜ ' + c.reason : '');
+      } else if (c && c.error) {
+        cloudPill.style.display = '';
+        document.getElementById('cloudTxt').textContent = '不可用';
+        cloudBox.className = 'cloudbox';
+      } else {
+        cloudPill.style.display = 'none';
+        cloudBox.className = 'cloudbox';
+      }
+    }
+
     const w = document.getElementById('warn');
     if (d.luma < 25) {
       w.textContent = '⚠️ 画面几乎全黑（亮度 ' + d.luma.toFixed(0) + '/255）：镜头可能被挡住了，或者手机贴太近把镜头盖住了。';
@@ -734,7 +1127,7 @@ async function refresh(){
     }
 
     document.getElementById('hist').innerHTML = d.history.map(h =>
-      `<tr><td>${h.t.toFixed(1)}s</td><td class="${h.label}">${h.label.toUpperCase()}</td><td>${h.p_cat.toFixed(4)}</td><td class="${h.verdict}">${NEU_SHORT[h.verdict] || ''}</td></tr>`
+      `<tr><td>${h.t.toFixed(1)}s</td><td class="${h.label}">${h.label.toUpperCase()}</td><td>${h.p_cat.toFixed(4)}</td><td class="${h.verdict}">${NEU_SHORT[h.verdict] || ''}</td><td>${h.cat_name || (h.similarity != null ? '未知猫' : '')}</td></tr>`
     ).join('');
 
     if (d.frames !== lastFrames) {  // 只有推理出新帧才拉图
@@ -745,8 +1138,75 @@ async function refresh(){
   setTimeout(refresh, 600);
 }
 async function snap(){ await fetch('/snapshot', {method:'POST'}); alert('已保存到 /dev/shm/shots'); }
+let regPinned = false;
+function openReg(){
+  regPinned = true;
+  const box = document.getElementById('regBox');
+  if (box) box.classList.add('on');
+  const input = document.getElementById('regName');
+  if (input) input.focus();
+}
+async function registerCat(){
+  const input = document.getElementById('regName');
+  const msg = document.getElementById('regMsg');
+  const btn = document.getElementById('regSave');
+  const name = (input && input.value || '').trim();
+  if (!name) { msg.textContent = '先填个名字'; if (input) input.focus(); return; }
+  if (btn) btn.disabled = true;
+  msg.textContent = '开始采样建档，请让猫保持在画面里…';
+  try{
+    const r = await fetch('/cat/register', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({name: name})
+    });
+    const d = await r.json();
+    if (!d.ok) {
+      msg.textContent = d.error || '建档失败';
+    } else {
+      msg.textContent = '✅ 已建档 #' + d.cat.cat_id + ' ' + d.cat.name + '（' + d.cat.color + '）· 再拍同一只猫就会显示已匹配';
+      input.value = '';
+      regPinned = false;
+      setTimeout(() => { if (msg.textContent.startsWith('✅')) msg.textContent = ''; }, 5000);
+    }
+  }catch(e){ msg.textContent = '请求失败（服务不可达）'; }
+  if (btn) btn.disabled = false;
+}
+async function cloudNow(){
+  const btn = document.getElementById('cloudBtn');
+  if (btn) { btn.disabled = true; btn.textContent = '云端复核中…'; }
+  try{
+    const r = await fetch('/cloud/analyze', {method:'POST'});
+    const d = await r.json();
+    if (!d.ok) alert('云端复核未完成：' + (d.error || '未知错误'));
+  }catch(e){ alert('云端复核请求失败（网络或服务不可达）'); }
+  if (btn) { btn.disabled = false; btn.textContent = '云端复核'; }
+}
 
+async function refreshHistory(){
+  try{
+    const r = await fetch('/history?limit=12', {cache: 'no-store'});
+    const d = await r.json();
+    if (d.ok) {
+      const t = d.today || {};
+      const names = (t.cats || []).map(c => c.name + ' ×' + c.count).join('、');
+      document.getElementById('histToday').textContent = '今日共 ' + (t.events || 0) + ' 次到访' +
+        (names ? '，见过：' + names : '（还没有记录到猫）');
+      const decTxt = {matched: '已匹配', ambiguous: '待确认', unknown: '未建档'};
+      const rows = (d.recent || []).map(e => {
+        const neu = e.notched === 'notched' ? ' · 已剪耳'
+          : (e.notched === 'intact' ? ' · 未剪耳' : '');
+        const sim = e.similarity != null ? Number(e.similarity).toFixed(2) : '—';
+        return '<tr><td class="dim">' + (e.day ? e.day.slice(5) + ' ' : '') + (e.time || '') + '</td>' +
+          '<td class="nm">' + (e.name || '未知猫') + '</td><td>' + (decTxt[e.decision] || e.decision || '') + '</td>' +
+          '<td>' + sim + '</td><td class="dim">' + (e.color || '—') + neu + '</td></tr>';
+      }).join('');
+      document.getElementById('histEvents').innerHTML = rows || '<tr><td class="dim">暂无记录</td></tr>';
+    }
+  }catch(e){}
+  setTimeout(refreshHistory, 5000);
+}
 refresh();
+refreshHistory();
 </script></body></html>"""
 
 
@@ -779,13 +1239,39 @@ class Handler(BaseHTTPRequestHandler):
                     "notched": STATE["notched"],
                     "color": STATE["color"],
                     "p_color": STATE["p_color"],
+                    "identity": STATE["identity"],
+                    "bbox": STATE.get("bbox"),
+                    "frame_size": STATE.get("frame_size"),
+                    "cloud": STATE.get("cloud"),
+                    "register": register_progress(),
                     "ear_enabled": STATE["ear_enabled"],
                     "history": list(STATE["history"]),
                 }
+            data["temp_c"] = _cpu_temp_c()
             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        elif path == "/history":
+            hist = HISTORY.get("history")
+            if hist is None:
+                data = {"ok": False, "error": "识别历史未启用"}
+            else:
+                try:
+                    qs = parse_qs(urlparse(self.path).query)
+                    limit = int((qs.get("limit") or ["20"])[0])
+                except Exception:
+                    limit = 20
+                limit = max(1, min(limit, 100))
+                data = {"ok": True, **hist.summary(limit=limit)}
+            body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
 
@@ -837,8 +1323,137 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    def _json(self, data: dict, status: int = 200) -> None:
+        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _cloud_analyze(self) -> None:
+        """立即对当前猫 ROI 做一次云端复核（页面按钮 / 外部调用）。"""
+        vision = CLOUD.get("vision")
+        if vision is None:
+            self._json({"ok": False, "error": "云端未启用：启动时加 --cloud deepseek"}, status=503)
+            return
+        with STATE_LOCK:
+            label = STATE["label"]
+            roi = STATE.get("roi")
+            ident = STATE["identity"]
+        if label != "cat" or roi is None:
+            self._json({"ok": False, "error": "当前画面没有判定到猫，先让猫进入画面"}, status=409)
+            return
+        try:
+            res = vision.analyze_cat(
+                roi, candidates=CLOUD["candidates"] or None, refs=CLOUD["refs"] or None
+            )
+        except Exception as exc:
+            self._json({"ok": False, "error": str(exc)[:200]}, status=502)
+            return
+        res["ts"] = round(time.time() - STATE["started"], 1)
+        res["local"] = {
+            "name": (ident or {}).get("name"),
+            "similarity": (ident or {}).get("similarity"),
+            "decision": (ident or {}).get("decision"),
+        }
+        with STATE_LOCK:
+            STATE["cloud"] = res
+        log(f"云端复核(手动)：{res.get('identity')} conf={res.get('confidence')} {res.get('latency_ms')}ms")
+        self._json(res)
+
+    def _read_json(self) -> dict:
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        if n <= 0 or n > 8192:
+            return {}
+        try:
+            data = json.loads(self.rfile.read(n).decode("utf-8"))
+        except Exception:
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _cat_register(self) -> None:
+        """把当前帧的猫 ROI 当第 1 帧，推理线程继续采满 N 帧后取均值，登记为新档案。"""
+        gallery = GALLERY.get("gallery")
+        if gallery is None:
+            self._json({"ok": False, "error": "档案库未启用：启动时加 --gallery models/cat_gallery.json"}, status=503)
+            return
+        payload = self._read_json()
+        name = str(payload.get("name") or "").strip()[:20]
+        if not name:
+            self._json({"ok": False, "error": "请先填写猫的名字"}, status=400)
+            return
+        with STATE_LOCK:
+            label = STATE["label"]
+            roi = STATE.get("roi")
+            ident = dict(STATE["identity"] or {})
+            color_label = ident.get("color_label") or STATE.get("color") or ""
+        if label != "cat" or roi is None:
+            self._json({"ok": False, "error": "当前画面没有判定到猫，先把猫正对镜头再点登记"}, status=409)
+            return
+        color_cn = COLOR_CN.get(str(color_label), str(color_label or ""))
+        target = max(1, int(GALLERY.get("samples") or 1))
+        with REGISTER_COND:
+            busy = GALLERY.get("pending")
+            if busy and not busy.get("done"):
+                p = None
+            else:
+                p = {
+                    "name": name,
+                    "color": color_cn,
+                    "rois": [roi.copy() if hasattr(roi, "copy") else roi],
+                    "target": target,
+                    "stage": "collecting",
+                    "done": False,
+                    "result": None,
+                    "error": None,
+                    "started": time.time(),
+                }
+                GALLERY["pending"] = p
+                REGISTER_COND.notify_all()
+        if p is None:
+            self._json({"ok": False, "error": "正在为另一只猫建档采样，等它完成再试"}, status=409)
+            return
+        if len(p["rois"]) >= target:
+            _finalize_pending()
+        deadline = time.time() + REGISTER_TIMEOUT
+        extended = False
+        with REGISTER_COND:
+            while not p["done"]:
+                if time.time() >= deadline:
+                    if p.get("stage") == "saving" and not extended:
+                        extended = True
+                        deadline = time.time() + 10.0
+                        continue
+                    break
+                REGISTER_COND.wait(timeout=0.5)
+            done, error, result = p["done"], p.get("error"), p.get("result")
+            progress = min(len(p.get("rois", [])), target)
+            if done:
+                GALLERY["pending"] = None
+        if not done:
+            self._json({
+                "ok": False,
+                "error": f"采样超时：{target} 帧只采到 {progress} 帧，请让猫保持在画面里再试",
+            }, status=408)
+            return
+        if error or not result:
+            self._json({"ok": False, "error": error or "建档失败"}, status=500)
+            return
+        self._json({"ok": True, **result})
+
     def do_POST(self):
-        if self.path != "/snapshot":
+        path = self.path.split("?", 1)[0]
+        if path == "/cloud/analyze":
+            self._cloud_analyze()
+            return
+        if path == "/cat/register":
+            self._cat_register()
+            return
+        if path != "/snapshot":
             self.send_error(404)
             return
         out_dir = Path("/dev/shm/shots") if Path("/dev/shm").exists() else Path("shots")
@@ -866,6 +1481,12 @@ def main() -> int:
     ap.add_argument("--stream-fps", type=float, default=8.0,
                     help="直播推流帧率上限（Pi4 1GB 建议 8，再高没收益）")
     ap.add_argument("--jpeg-quality", type=int, default=75, help="推流 JPEG 质量")
+    ap.add_argument("--stream-quality", type=int, default=0,
+                    help="直播流单独 JPEG 质量（0=跟 --jpeg-quality）")
+    ap.add_argument("--stream-scale", type=float, default=1.0,
+                    help="直播流单独缩放比例（如 0.75，1.0=不缩放；不影响识别与快照）")
+    ap.add_argument("--wb-temp", type=int, default=0,
+                    help="锁定白平衡色温（如 4000，需 v4l2-ctl；0=自动白平衡，室内混合光下会漂移）")
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--rotate", type=int, default=0, choices=(0, 90, 180, 270))
     ap.add_argument("--threshold", type=float, default=0.5, help="猫/非猫判定阈值")
@@ -886,7 +1507,22 @@ def main() -> int:
     ap.add_argument("--detector-model", default="",
                     help="YOLO ONNX 路径，留空自动找 models/yolov8n_320.onnx")
     ap.add_argument("--det-conf", type=float, default=0.25, help="YOLO 置信度阈值")
+    ap.add_argument("--gallery", default="",
+                    help="已建档猫特征库 JSON（models/cat_gallery.json）；留空=不做猫档案比对")
+    ap.add_argument("--identity-threshold", type=float, default=None,
+                    help="覆盖 gallery 里的匹配阈值")
+    ap.add_argument("--register-samples", type=int, default=3,
+                    help="网页登记建档连续采样的帧数（取特征均值，默认 3 帧）")
+    ap.add_argument("--history", default="data/cat_history.json",
+                    help="识别历史 JSON 路径；留空=不记录")
+    ap.add_argument("--history-cooldown", type=float, default=60.0,
+                    help="同一只猫两次到访记录的最小间隔秒数（去重，默认 60s）")
     ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--cloud", default="off", choices=("off", "deepseek"),
+                    help="云端视觉复核后端：off / deepseek（需要 DEEPSEEK_API_KEY）")
+    ap.add_argument("--cloud-interval", type=float, default=8.0,
+                    help="云端复核最小间隔秒数（只在判定到猫时调用，省 token）")
+    ap.add_argument("--cloud-model", default="", help="覆盖云端模型名，默认 deepseek-flash")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--stall-timeout", type=float, default=60.0,
                     help="摄像头多少秒没有新帧就退出等待重启（0=关闭看门狗）")
@@ -947,9 +1583,58 @@ def main() -> int:
             f"conf={detector.conf_thres}"
         )
 
+    gallery = None
+    if args.gallery:
+        try:
+            from modules.catface.gallery import CatGallery
+
+            gallery = CatGallery(
+                args.gallery,
+                threshold=args.identity_threshold,
+                intra_op_threads=args.threads,
+            )
+            GALLERY["gallery"] = gallery
+            GALLERY["samples"] = max(1, int(args.register_samples))
+            log(
+                f"猫档案库 {args.gallery}：{len(gallery.entries)} 只猫，"
+                f"thr={gallery.threshold:.2f}±{gallery.band:.2f}"
+            )
+        except Exception as exc:
+            log(f"猫档案库不可用，跳过个体识别：{exc}")
+
+    if args.history:
+        try:
+            from modules.history import CatHistory
+
+            HISTORY["history"] = CatHistory(args.history, cooldown=args.history_cooldown)
+            log(
+                f"识别历史 {args.history}：已有 {len(HISTORY['history'].events)} 条记录，"
+                f"冷却 {args.history_cooldown:.0f}s"
+            )
+        except Exception as exc:
+            log(f"识别历史不可用，跳过：{exc}")
+
+    if args.cloud == "deepseek":
+        try:
+            from modules.cloud.deepseek_vision import DeepSeekVision
+
+            vision = DeepSeekVision(model=args.cloud_model or None)
+            CLOUD["vision"] = vision
+            if gallery is not None:
+                refresh_cloud_refs(gallery)
+            log(
+                f"云端复核 {vision.model}：{len(CLOUD['candidates'])} 只档案猫，"
+                f"参考照 {len(CLOUD['refs'])} 张，间隔 {args.cloud_interval:.0f}s"
+            )
+            threading.Thread(target=cloud_loop, args=(vision, args.cloud_interval), daemon=True).start()
+        except Exception as exc:
+            log(f"云端复核不可用，跳过：{exc}")
+
     frame_fn, close_fn = open_camera(args)
     threading.Thread(target=capture_frames, args=(args, frame_fn), daemon=True).start()
-    threading.Thread(target=infer_loop, args=(args, clf, notch, detector, color_clf), daemon=True).start()
+    threading.Thread(
+        target=infer_loop, args=(args, clf, notch, detector, color_clf, gallery), daemon=True
+    ).start()
 
     if args.stall_timeout > 0:
         threading.Thread(

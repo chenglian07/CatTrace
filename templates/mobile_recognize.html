@@ -210,6 +210,19 @@
         @keyframes spin {
             to { transform: rotate(360deg); }
         }
+        /* 云端复核结果框（DeepSeek 视觉复核的第二意见，与本地结论并列展示） */
+        .cloud-result {
+            display: none;
+            margin-top: 12px;
+            padding: 10px 12px;
+            border-radius: 10px;
+            background: #16233d;
+            color: #dbe6ff;
+            font-size: 13px;
+            line-height: 1.7;
+            text-align: left;
+        }
+        .cloud-result.show { display: block; }
     </style>
 </head>
 <body>
@@ -404,6 +417,8 @@
                         <button class="btn btn-secondary" onclick="window.location.href='/cats?id=${data.cat_id}'">
                             查看详情
                         </button>
+                        <button class="btn btn-secondary" onclick="cloudCheck()">☁ 云端复核</button>
+                        <div class="cloud-result" id="cloudResult"></div>
                     </div>
                 `;
             } else {
@@ -429,8 +444,44 @@
                         <button class="btn btn-secondary" onclick="location.reload()">
                             重新识别
                         </button>
+                        <button class="btn btn-secondary" onclick="cloudCheck()">☁ 云端复核</button>
+                        <div class="cloud-result" id="cloudResult"></div>
                     </div>
                 `;
+            }
+        }
+
+        // ==================== 云端复核（DeepSeek 视觉） ====================
+        // 把同一张照片发给 /api/cloud/analyze，结果作为「第二意见」展示，不自动改判本地结论
+        async function cloudCheck() {
+            const box = document.getElementById('cloudResult');
+            const file = window.lastUploadedFile;
+            if (!box) return;
+            if (!file) { showToast('请先上传或拍摄一张猫咪照片', 'error'); return; }
+            box.classList.add('show');
+            box.textContent = '☁ 云端复核中，通常 1~5 秒…';
+            const formData = new FormData();
+            formData.append('image', file, file.name || 'cat.jpg');
+            try {
+                const response = await fetch('/api/cloud/analyze', { method: 'POST', body: formData });
+                const data = await response.json();
+                if (!data.success) {
+                    box.textContent = '☁ 云端复核未完成：' + (data.message || '未知错误');
+                    return;
+                }
+                const c = data.cloud || {};
+                const who = c.identity === 'none' ? '不在档案中'
+                    : (c.identity === 'unclear' || !c.identity) ? '不确定' : c.identity;
+                const ear = { yes: '有剪耳', no: '未见剪耳', unclear: '看不清' }[c.ear_notched] || '看不清';
+                box.innerHTML = '<strong>☁ 云端复核（' + (c.model || 'deepseek') + '，'
+                    + ((c.latency_ms || 0) / 1000).toFixed(1) + 's）</strong><br>'
+                    + '判断：' + (c.is_cat ? '是猫' : '未看到猫') + ' · 花色：' + (c.color || '—')
+                    + ' · 耳朵：' + ear + ' · 更像：<strong>' + who + '</strong>'
+                    + (c.confidence != null ? '（' + Number(c.confidence).toFixed(2) + '）' : '')
+                    + '<br>描述：' + (c.description || '—')
+                    + (c.reason ? '<br>依据：' + c.reason : '');
+            } catch (error) {
+                box.textContent = '☁ 云端复核请求失败（网络或服务不可达）';
             }
         }
 

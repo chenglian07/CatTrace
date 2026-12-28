@@ -42,19 +42,6 @@ def sample_frame_packet(**over) -> FramePacket:
     return FramePacket.build(**kwargs)
 
 
-def sample_cat_detection(**over) -> CatDetection:
-    kwargs = dict(
-        packet_id="pkt-0001",
-        det_id="det-0001",
-        bbox=[120.0, 80.0, 200.0, 160.0],
-        det_score=0.91,
-        model_version="yolov8n-320-v0",
-        image_size=[640, 480],
-    )
-    kwargs.update(over)
-    return CatDetection(**kwargs)
-
-
 def sample_landmarks(**over) -> Landmarks:
     kwargs = dict(
         left_eye=[200.0, 220.0],
@@ -145,3 +132,17 @@ def sample_action_event(**over) -> ActionEvent:
     )
     kwargs.update(over)
     return ActionEvent(**kwargs)
+
+
+def sample_cat_detection(**over) -> CatDetection:
+    kwargs = dict(
+        packet_id="pkt-0001",
+        det_id="det-0001",
+        bbox=[120.0, 80.0, 320.0, 280.0],
+        det_score=0.91,
+        class_id=15,
+        model_version="yolov8n-320-v0",
+        image_size=[640, 480],
+    )
+    kwargs.update(over)
+    return CatDetection(**kwargs)

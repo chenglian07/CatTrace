@@ -1552,6 +1552,192 @@ def post_learning_train():
     save_data(data)
     return jsonify(result)
 
+# ---------- 猫档案视觉识别与登记（基于已建档 gallery） ----------
+_GALLERY = None
+_GALLERY_LOCK = threading.RLock()
+
+
+def _get_gallery():
+    """懒加载猫档案特征库；未建档或缺少依赖时返回 None，不影响其他接口。"""
+    global _GALLERY
+    with _GALLERY_LOCK:
+        if _GALLERY is not None:
+            return _GALLERY
+        gallery_path = os.environ.get('CATTRACE_GALLERY', os.path.join(BASE_DIR, 'models', 'cat_gallery.json'))
+        if not os.path.exists(gallery_path):
+            return None
+        try:
+            from modules.catface.gallery import CatGallery
+
+            _GALLERY = CatGallery(gallery_path, intra_op_threads=2)
+            return _GALLERY
+        except Exception as e:
+            app.logger.warning('猫档案库加载失败：%s', e)
+            return None
+
+
+@app.route('/api/recognize', methods=['POST'])
+def api_recognize():
+    """上传猫咪照片，与已建档 gallery 比对，返回猫档案信息或 unknown。"""
+    from io import BytesIO
+    from PIL import Image, ImageOps
+
+    file = request.files.get('image')
+    if not file or not file.filename:
+        return jsonify({'success': False, 'matched': False, 'message': '请先上传猫咪照片'}), 400
+    try:
+        img = ImageOps.exif_transpose(Image.open(BytesIO(file.read())).convert('RGB'))
+    except Exception as e:
+        return jsonify({'success': False, 'matched': False, 'message': f'图片无法读取：{e}'}), 400
+
+    gallery = _get_gallery()
+    if gallery is None:
+        return jsonify({
+            'success': True, 'matched': False, 'decision': 'unknown',
+            'confidence': 0.0, 'message': '尚未建立猫档案特征库，请先建档',
+        })
+
+    try:
+        ident = gallery.match(img)
+    except Exception as e:
+        app.logger.warning('识别失败：%s', e)
+        return jsonify({'success': False, 'matched': False, 'message': f'识别失败：{e}'}), 500
+
+    matched = ident['decision'] == 'matched' and ident.get('cat_id') is not None
+    cat = None
+    if matched:
+        with DATA_LOCK:
+            cat = next((c for c in load_data().get('cats', []) if c.get('id') == ident['cat_id']), None)
+    return jsonify({
+        'success': True,
+        'matched': matched,
+        'decision': ident['decision'],
+        'cat_id': ident['cat_id'],
+        'cat_name': (cat or {}).get('name') or ident.get('name'),
+        'confidence': ident['similarity'],
+        'cat_location': (cat or {}).get('location') or ident.get('location') or '未知',
+        'cat_status': (cat or {}).get('status') or ident.get('color') or '未知',
+        'cat_health': (cat or {}).get('health') or '',
+        'cat_description': (cat or {}).get('description') or '',
+        'color': ident.get('color_label'),
+        'p_color': ident.get('p_color'),
+        'gallery_version': ident.get('gallery_version'),
+        'message': '识别成功' if matched else ('疑似已建档猫咪，请再拍一张' if ident['decision'] == 'ambiguous' else '这只猫尚未建档'),
+    })
+
+
+@app.route('/api/cat/register', methods=['POST'])
+def api_cat_register():
+    """登记新猫：图片特征写入 gallery，同时向 data.json 新增一份猫档案。"""
+    from io import BytesIO
+    from PIL import Image, ImageOps
+
+    name = (request.form.get('name') or '').strip()
+    if not name:
+        return jsonify({'success': False, 'message': '请填写猫咪名称'}), 400
+    file = request.files.get('image')
+    if not file or not file.filename:
+        return jsonify({'success': False, 'message': '请上传猫咪照片用于建档'}), 400
+    try:
+        img = ImageOps.exif_transpose(Image.open(BytesIO(file.read())).convert('RGB'))
+    except Exception as e:
+        return jsonify({'success': False, 'message': f'图片无法读取：{e}'}), 400
+
+    gallery = _get_gallery()
+    if gallery is None:
+        return jsonify({'success': False, 'message': '猫档案库未初始化，请先在服务端执行 gallery build'}), 503
+
+    with DATA_LOCK:
+        data = load_data()
+        cats = data.setdefault('cats', [])
+        new_id = max([int(c.get('id', 0)) for c in cats] + [0]) + 1
+        cat = {
+            'id': new_id,
+            'name': name,
+            'nickname': (request.form.get('nickname') or '').strip(),
+            'gender': request.form.get('gender') or 'unknown',
+            'age': (request.form.get('age') or '').strip(),
+            'color': (request.form.get('color') or '').strip(),
+            'location': (request.form.get('location') or '').strip(),
+            'description': (request.form.get('description') or '').strip(),
+            'status': 'free',
+            'health': '健康',
+            'neutered': False,
+            'adoption_ready': False,
+            'feed_count': 0,
+            'views': 0,
+            'image': f'cat{new_id}.jpg',
+        }
+        try:
+            gallery.add_images(new_id, name, [img], cat)
+        except Exception as e:
+            app.logger.warning('gallery 建档失败：%s', e)
+            return jsonify({'success': False, 'message': f'特征建档失败：{e}'}), 500
+        cats.append(cat)
+        save_data(data)
+    return jsonify({'success': True, 'cat_id': new_id, 'message': f'已为 {name} 建档，下次识别即可认出'})
+
+
+# ---------- 云端视觉复核（DeepSeek deepseek-flash，支持图片输入） ----------
+_CLOUD = {"vision": None, "checked": False}
+
+
+def _get_cloud_vision():
+    """懒加载 DeepSeek 客户端；没配 key（~/.config/cattrace/deepseek.env）或模块缺失时返回 None。"""
+    if _CLOUD["checked"]:
+        return _CLOUD["vision"]
+    _CLOUD["checked"] = True
+    try:
+        from modules.cloud.deepseek_vision import DeepSeekVision
+
+        _CLOUD["vision"] = DeepSeekVision()
+    except Exception as e:
+        app.logger.info('云端视觉复核未启用：%s', e)
+        _CLOUD["vision"] = None
+    return _CLOUD["vision"]
+
+
+@app.route('/api/cloud/analyze', methods=['POST'])
+def api_cloud_analyze():
+    """上传照片 → 云端复核（是否猫/花色/剪耳/像档案里哪只）+ 本地 gallery 比对结果。
+
+    云端结果是「第二意见」：本地阈值判定仍是主结论，两者不一致时前端并列展示、不自动改判。
+    """
+    from io import BytesIO
+    from PIL import Image, ImageOps
+
+    vision = _get_cloud_vision()
+    if vision is None:
+        return jsonify({'success': False, 'message': '云端复核未配置（缺少 DEEPSEEK_API_KEY）'}), 503
+    file = request.files.get('image')
+    if not file or not file.filename:
+        return jsonify({'success': False, 'message': '请先上传猫咪照片'}), 400
+    try:
+        img = ImageOps.exif_transpose(Image.open(BytesIO(file.read())).convert('RGB'))
+    except Exception as e:
+        return jsonify({'success': False, 'message': f'图片无法读取：{e}'}), 400
+
+    candidates, refs = [], []
+    gallery = _get_gallery()
+    if gallery is not None:
+        candidates = [{'name': e.get('name', ''), 'color': e.get('color', '')} for e in gallery.entries]
+        got = gallery.ref_images()
+        refs = got if len(got) == len(candidates) else []
+
+    try:
+        cloud = vision.analyze_cat(img, candidates=candidates or None, refs=refs or None)
+    except Exception as e:
+        app.logger.warning('云端复核失败：%s', e)
+        return jsonify({'success': False, 'message': f'云端复核失败：{e}'}), 502
+
+    local = None
+    if gallery is not None:
+        try:
+            local = gallery.match(img)
+        except Exception as e:
+            app.logger.warning('本地比对失败：%s', e)
+    return jsonify({'success': True, 'cloud': cloud, 'local': local})
+
 # ========== 健康检查 ==========
 # 区分「进程存活」与「依赖就绪」：数据库短暂故障不应让平台误判进程崩溃。
 @app.route('/health/live')

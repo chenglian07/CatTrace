@@ -35,8 +35,8 @@ from tests.factories import (
 
 MODELS = {
     "frame_packet": (FramePacket, ["source"]),
-    "cat_detection": (CatDetection, []),
     "cat_face": (CatFace, ["landmarks", "head_pose", "identity", "quality"]),
+    "cat_detection": (CatDetection, ["bbox", "det_score", "class_id", "model_version", "image_size"]),
     "ear_notch": (EarNotch, ["left", "right", "neutered"]),
     "detection_event": (DetectionEvent, ["cat", "neutered", "votes", "evidence"]),
     "action_event": (ActionEvent, []),
@@ -44,8 +44,8 @@ MODELS = {
 
 SAMPLES = {
     "frame_packet": sample_frame_packet,
-    "cat_detection": sample_cat_detection,
     "cat_face": sample_cat_face,
+    "cat_detection": sample_cat_detection,
     "ear_notch": sample_ear_notch,
     "detection_event": sample_detection_event,
     "action_event": sample_action_event,

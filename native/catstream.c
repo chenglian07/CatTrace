@@ -77,6 +77,7 @@ static pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
 static Frame g_frame;
 static uint8_t *g_frame_storage = NULL;
 static uint64_t g_frames = 0;
+static uint64_t g_slow_clients = 0;
 static double g_fps_smooth = 0.0;
 static double g_start_ts = 0.0;
 
@@ -137,6 +138,10 @@ static void *capture_thread(void *arg) {
     }
 
     unsigned int nbuf = req.count < V4L2_BUFFERS ? req.count : V4L2_BUFFERS;
+    unsigned int mapped = 0;
+    enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    int streaming = 0;
+
     for (unsigned int i = 0; i < nbuf; i++) {
         struct v4l2_buffer buf;
         memset(&buf, 0, sizeof(buf));
@@ -145,26 +150,28 @@ static void *capture_thread(void *arg) {
         buf.index = i;
         if (xioctl(fd, VIDIOC_QUERYBUF, &buf) == -1) {
             log_msg("VIDIOC_QUERYBUF[%u] 失败: %s", i, strerror(errno));
-            return NULL;
+            goto cleanup;
         }
         bufs[i].len = buf.length;
         bufs[i].ptr = mmap(NULL, buf.length, PROT_READ | PROT_WRITE,
                            MAP_SHARED, fd, buf.m.offset);
         if (bufs[i].ptr == MAP_FAILED) {
+            bufs[i].ptr = NULL;
             log_msg("mmap[%u] 失败: %s", i, strerror(errno));
-            return NULL;
+            goto cleanup;
         }
+        mapped++;
         if (xioctl(fd, VIDIOC_QBUF, &buf) == -1) {
             log_msg("VIDIOC_QBUF[%u] 失败: %s", i, strerror(errno));
-            return NULL;
+            goto cleanup;
         }
     }
 
-    enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     if (xioctl(fd, VIDIOC_STREAMON, &type) == -1) {
         log_msg("VIDIOC_STREAMON 失败: %s", strerror(errno));
-        return NULL;
+        goto cleanup;
     }
+    streaming = 1;
     log_msg("V4L2 采集已启动: %s %dx%d MJPG, 目标 %d fps",
             g_cfg.device, g_cfg.width, g_cfg.height, g_cfg.fps);
 
@@ -235,11 +242,14 @@ static void *capture_thread(void *arg) {
         }
     }
 
-    xioctl(fd, VIDIOC_STREAMOFF, &type);
-    for (unsigned int i = 0; i < nbuf; i++) {
+cleanup:
+    if (streaming) {
+        xioctl(fd, VIDIOC_STREAMOFF, &type);
+        log_msg("V4L2 采集已停止，共 %llu 帧", (unsigned long long)g_frames);
+    }
+    for (unsigned int i = 0; i < mapped; i++) {
         if (bufs[i].ptr) munmap(bufs[i].ptr, bufs[i].len);
     }
-    log_msg("V4L2 采集已停止，共 %llu 帧", (unsigned long long)g_frames);
     return NULL;
 }
 
@@ -314,13 +324,24 @@ static void handle_client(int fd) {
     struct timeval rcv_timo = { .tv_sec = 5, .tv_usec = 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_timo, sizeof(rcv_timo));
 
+    /* HTTP 头可能分片到达，循环读满请求头再解析，避免把 /stream 误判成 / */
     char req[4096];
-    ssize_t n = recv(fd, req, sizeof(req) - 1, 0);
-    if (n <= 0) {
+    size_t total = 0;
+    while (total < sizeof(req) - 1 && g_running) {
+        ssize_t n = recv(fd, req + total, sizeof(req) - 1 - total, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        total += (size_t)n;
+        req[total] = '\0';
+        if (strstr(req, "\r\n\r\n") || strstr(req, "\n\n")) break;
+    }
+    if (total == 0) {
         close(fd);
         return;
     }
-    req[n] = '\0';
 
     char path[512] = "/";
     if (sscanf(req, "GET %511s", path) != 1) path[0] = '/';
@@ -346,7 +367,11 @@ static void handle_client(int fd) {
             }
             int ok = send_jpeg_part(fd, jpg, len);
             free(jpg);
-            if (ok != 0) break;
+            if (ok != 0) {
+                /* 发送超时或断连：记一次慢客户端，主动断开以免堆积缓冲 */
+                __atomic_fetch_add(&g_slow_clients, 1, __ATOMIC_RELAXED);
+                break;
+            }
             last_seq = seq;
         }
     } else if (strncmp(path, "/snapshot.jpg", 13) == 0) {
@@ -376,14 +401,16 @@ static void handle_client(int fd) {
         pthread_mutex_unlock(&g_lock);
         uptime = now_sec() - g_start_ts;
 
+        uint64_t slow = __atomic_load_n(&g_slow_clients, __ATOMIC_RELAXED);
         char body[512];
         int blen = snprintf(body, sizeof(body),
             "{\"source\":\"c-v4l2-mjpg\",\"device\":\"%s\","
             "\"width\":%d,\"height\":%d,\"stream_fps\":%.2f,"
             "\"stream_frames\":%llu,\"frame_bytes\":%zu,"
-            "\"uptime_s\":%.1f,\"wb_temp\":%d}\n",
+            "\"uptime_s\":%.1f,\"wb_temp\":%d,\"slow_clients\":%llu}\n",
             g_cfg.device, g_cfg.width, g_cfg.height, fps,
-            (unsigned long long)frames, bytes, uptime, g_cfg.wb_temp);
+            (unsigned long long)frames, bytes, uptime, g_cfg.wb_temp,
+            (unsigned long long)slow);
         char hdr[160];
         int hlen = snprintf(hdr, sizeof(hdr),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"

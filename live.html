@@ -2908,7 +2908,9 @@
        直播能力由 main 上的 live_proxy.py 提供（/api/live/info、/api/live/stream）。
        未配置远端地址时 info.enabled=false，直接进演示模式，不发多余请求。
        ============================================================ */
-    function setCamMode(mode) {
+    var streamStarted = false, snapUrl = null;
+
+    function setCamMode(mode, snapshotUrl) {
         camMode = mode;
         var img = $('liveStreamImg');
         var stage = $('demoStage');
@@ -2916,8 +2918,30 @@
         if (mode === 'live') {
             stage.hidden = true;
             img.hidden = false;
-            if (!img.getAttribute('src')) img.src = img.dataset.src;
+            var streamUrl = img.dataset.src;
+            if (!streamStarted) {
+                // 先用 /api/live/snapshot 单帧立即出画面，避免 MJPEG 首帧等待时黑屏；
+                // 快照加载成功后无缝切到持续 MJPEG 流
+                if (snapshotUrl) {
+                    snapUrl = snapshotUrl;
+                    img.onload = function () {
+                        img.onload = null;
+                        if (camMode !== 'live') return;
+                        streamStarted = true;
+                        img.src = streamUrl;
+                    };
+                    img.src = snapshotUrl;
+                } else {
+                    streamStarted = true;
+                    img.src = streamUrl;
+                }
+            } else if (img.getAttribute('src') !== streamUrl) {
+                img.src = streamUrl;
+            }
         } else {
+            streamStarted = false;
+            snapUrl = null;
+            img.onload = null;
             img.hidden = true;
             stage.hidden = false;
             stage.classList.toggle('is-offline', mode === 'offline');
@@ -3174,14 +3198,22 @@
 
         function applyInfo(info) {
             var enabled = !!(info && info.enabled);
-            setCamMode(enabled ? 'live' : 'demo');
+            setCamMode(enabled ? 'live' : 'demo', enabled && info && info.snapshot_url);
             applyHistory(enabled && info && info.history_url);
             applyStats(enabled && info && info.stats_url);
             registerUrl = (enabled && info && info.register_url) || null;
             return enabled;
         }
 
-        img.addEventListener('error', function () { setCamMode('offline'); });
+        img.addEventListener('error', function () {
+            // 首帧快照不可用时直接切 MJPEG 流，不误判为摄像头离线
+            if (camMode === 'live' && snapUrl && img.getAttribute('src') === snapUrl) {
+                streamStarted = true;
+                img.src = img.dataset.src;
+                return;
+            }
+            setCamMode('offline');
+        });
 
         fetch('/api/live/info', { headers: { Accept: 'application/json' }, cache: 'no-store' })
             .then(function (res) {

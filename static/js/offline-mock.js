@@ -424,7 +424,7 @@
   },
   "/api/learning/insights": {
     "cats_tracked": 0,
-    "generated_at": "2026-12-30T10:38:35",
+    "generated_at": "2026-12-30T10:52:36",
     "insights": [
       "平台累计记录 0 次投喂行为",
       "有 0 位活跃用户（投喂 3 次以上）"

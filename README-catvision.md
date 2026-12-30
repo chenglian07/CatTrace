@@ -209,14 +209,20 @@ feat/<模块>-<简述>       功能分支，例：feat/earnotch-flip-augmentatio
 
 ### 在树莓派上更新代码
 
-`/home/lyx/catvision` 已是 git 仓库（配好只读 deploy key），直接拉：
+现场目录 `/home/lyx/catvision` 是早期基线的 git 副本，包含运行产生的 `data/`、`models/cat_gallery.json`
+以及未跟踪的权重/脚本，直接 `git pull` 会与本地改动冲突。推荐从开发机按文件同步运行所需代码与档案，
+再重启用户级服务：
 
 ```bash
-cd /home/lyx/catvision && git pull
-source /home/lyx/venvs/catvision/bin/activate && pytest -q
+# 在开发机执行（示例：同步直播页与识别历史模块）
+scp scripts/pi_phone_demo.py templates/live.html modules/history.py \
+  lyx@<Pi-IP>:~/catvision/
+ssh lyx@<Pi-IP> 'systemctl --user restart catvision-camera.service cattrace-web.service'
 ```
 
-Pi 只能拉不能推 —— 代码一律从开发机 push。
+`deploy/catvision-camera.service` 的 ExecStart 是已确认的现场启动参数（YOLOv8n 320、
+小帧 24 fps、4000K 白平衡、7 只猫档案）。Pi 侧的 `data/cat_history.json` 与现场新增档案
+属于运行数据，同步回仓库前先确认是否需要保留现场状态。
 
 ---
 

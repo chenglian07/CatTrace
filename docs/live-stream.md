@@ -6,16 +6,20 @@
 ## 1. 数据怎么走
 
 ```
-树莓派摄像头 (CSI)
-   │  picamera2
-   ▼
-树莓派 MJPEG 服务 :8000/stream        ← scripts/pi_phone_demo.py
-   │  HTTP multipart/x-mixed-replace
-   ▼
-Flask /api/live/stream（同源代理，app.py + live_proxy.py）
+USB 彩色摄像头（OpenCV V4L2 + MJPG，v4l2 锁 4000K 白平衡）
    │
-   ▼
-浏览器 <img id="liveStream">
+   ├─ 采集/推流线程 → 树莓派 MJPEG :8000/stream（24 fps，缩放 0.75 / q60）
+   │                      │  HTTP multipart/x-mixed-replace
+   │                      ▼
+   │                 Flask /api/live/stream（同源代理，app.py + live_proxy.py）
+   │                      │
+   │                      ▼
+   │                 浏览器 <img id="liveStream"> + 识别框叠加
+   │
+   └─ 推理线程（1 fps）→ YOLOv8n 320 → 颜色特征/花色/剪耳 → 档案匹配 + 识别历史
+                          │  /stats（含 bbox、temp_c）、/history、POST /cat/register
+                          ▼
+                      Flask /api/live/stats、/api/live/history、/api/live/register
 ```
 
 **为什么不让浏览器直连树莓派？**
@@ -56,15 +60,12 @@ python app.py
 ```bash
 cd ~/catvision
 
-# CSI 摄像头（IMX219 等）
-python scripts/pi_phone_demo.py --rotate 180 --port 8000 \
-  --stream-fps 8 --fps 2 --threads 1
-
-# USB 摄像头：必须显式 --source usb，否则走 picamera2 只能拿到灰度画面
-python scripts/pi_phone_demo.py --source usb --rotate 180 --port 8000 \
-  --stream-fps 8 --fps 1 --threads 2 --earnotch auto \
-  --earnotch-model models/earnotch_resnet18224_v0.onnx \
-  --detector yolo --detector-model models/yolov8n_320_int8.onnx
+# USB 彩色摄像头（当前现场命令，与 deploy/catvision-camera.service 一致）
+python scripts/pi_phone_demo.py --source usb --rotate 0 --port 8000 \
+  --fps 1 --stream-fps 24 --stream-quality 60 --stream-scale 0.75 --threads 2 \
+  --earnotch auto --earnotch-model models/tnr_best.onnx --no-tta \
+  --detector yolo --detector-model models/yolov8n_320.onnx \
+  --color-model models/color_best.onnx --gallery models/cat_gallery.json --wb-temp 4000
 ```
 
 确认能出画面：手机或电脑浏览器打开 `http://<树莓派IP>:8000/`。
@@ -92,13 +93,13 @@ USB 摄像头对供电敏感，`lsusb` 里能看到设备但 `/dev/video*` 没�
 网页直播间要的是干净画面，所以调试标注不会烧进直播流；`stream_frames` 连续 5 秒
 不增长时前端判定「画面已冻结」并自动重连。
 
-> Pi 4（1GB）实测：`--threads 4` 会占满约 312% CPU，首帧可能等十几秒；
-> 改成 `--threads 1` 后占用约 100%，首屏稳定在 1 秒左右。`--stream-fps 8`
-> 是持续视频流目标帧率，`--fps 2` 是 AI 分类目标帧率。采集和推理由两个线程
-> 解耦，推理变慢不会卡住直播。首页分别显示“视频 fps”和“识别 fps”。
+> Pi 4B（1GB）现场实测：`--stream-fps 24 --stream-quality 60 --stream-scale 0.75`
+> 小帧推流约 24 fps，`--fps 1` 配合 YOLOv8n 320 推理稳定在 1.0 fps（单帧检测约 0.30s），
+> 采集/推流与 AI 推理解耦，互不拖累；CPU 约 100%，节点温度 53~66°C。
+> `--wb-temp 4000` 用 v4l2 锁定 4000K 白平衡，避免自动白平衡漂移导致的偏色。
 >
-> 电源必须是稳定的 5V/3A。若 `vcgencmd get_throttled` 不是 `0x0`，先处理欠压，
-> 否则会出现花屏、掉线、USB/CSI 设备重启等难排查的问题。
+> 电源必须是稳定的 5V/3A。更换稳定电源后 `vcgencmd get_throttled` = `0x0`；
+> 若不是 `0x0`，先处理欠压，否则会出现花屏、掉线、USB/CSI 设备重启等难排查的问题。
 
 ### 推荐：用 systemd 用户服务保持树莓派直播常驻
 
@@ -141,8 +142,9 @@ Linux / macOS：
 
 ```bash
 export CATTRACE_LIVE_URL=http://192.168.1.50:8000/stream
-export CATTRACE_LIVE_STATS=http://192.168.1.50:8000/stats   # 可选，显示识别状态
+export CATTRACE_LIVE_STATS=http://192.168.1.50:8000/stats   # 可选，识别徽标/识别框/节点温度
 export CATTRACE_LIVE_SNAPSHOT=http://192.168.1.50:8000/snapshot.jpg  # 可选，首屏单帧
+export CATTRACE_LIVE_HISTORY=http://192.168.1.50:8000/history    # 可选，真实识别历史与今日统计
 python app.py
 ```
 
@@ -152,6 +154,7 @@ Windows PowerShell：
 $env:CATTRACE_LIVE_URL   = "http://192.168.1.50:8000/stream"
 $env:CATTRACE_LIVE_STATS = "http://192.168.1.50:8000/stats"
 $env:CATTRACE_LIVE_SNAPSHOT = "http://192.168.1.50:8000/snapshot.jpg"
+$env:CATTRACE_LIVE_HISTORY = "http://192.168.1.50:8000/history"
 python app.py
 ```
 
@@ -176,7 +179,9 @@ python app.py
 | `GET /api/live/info` | 是否可用 + 各端点地址 | 前端启动时调一次 |
 | `GET /api/live/stream` | MJPEG 视频流 | 原样转发，`Cache-Control: no-store` |
 | `GET /api/live/snapshot` | 截当前一帧 JPEG | 配了单帧接口时直接取图；否则从 MJPEG 流里抠帧 |
-| `GET /api/live/stats` | 识别状态 JSON | 需要配 `CATTRACE_LIVE_STATS` |
+| `GET /api/live/stats` | 识别状态 JSON（含 bbox、节点温度） | 需要配 `CATTRACE_LIVE_STATS` |
+| `GET /api/live/history` | 真实识别历史与今日统计 | 配 `CATTRACE_LIVE_HISTORY`，或从 STATS/LIVE_URL 自动推导 |
+| `POST /api/live/register` | 转发树莓派 `/cat/register` 多帧建档 | 陌生猫记录「给它建档」按钮使用；50s 超时，透传失败原因 |
 
 环境变量：
 
@@ -185,6 +190,7 @@ python app.py
 | `CATTRACE_LIVE_URL` | 是（否则关闭） | `http://192.168.1.50:8000/stream` |
 | `CATTRACE_LIVE_STATS` | 否 | `http://192.168.1.50:8000/stats` |
 | `CATTRACE_LIVE_SNAPSHOT` | 否；建议配置 | `http://192.168.1.50:8000/snapshot.jpg` |
+| `CATTRACE_LIVE_HISTORY` | 否；自动推导 | `http://192.168.1.50:8000/history` |
 | `CATTRACE_LIVE_TIMEOUT` | 否，默认 8 秒 | `5` |
 
 ## 4. 前端行为
@@ -203,8 +209,8 @@ python app.py
 |---|---|---|
 | 延迟约 0.2~0.5s | MJPEG 逐帧推流 | 要 <200ms 且多人观看 → WebRTC（go2rtc / MediaMTX） |
 | 每个观众占一个 Flask 线程 | 同步转发 | 观众变多 → Nginx `proxy_pass` 直接转发，绕开 Flask |
-| AI 识别约 2 FPS | 1GB 机器上 ONNX 分类算力有限 | 采集/推流与推理双线程解耦；画面按 `--stream-fps` 连续推送，识别按 `--fps` 消费最新帧 |
-| Pi 4 只有 1GB 内存 | 硬件 | 关掉不用的分类线程（`--threads 1`），并换 5V/3A 电源 |
+| AI 识别约 1.0 FPS | 1GB 机器上 ONNX 推理算力有限 | 采集/推流与推理双线程解耦；画面按 `--stream-fps 24` 小帧连续推送，识别按 `--fps 1` 消费最新帧 |
+| Pi 4 只有 1GB 内存 | 硬件 | `--threads 2` 给 Chromium 留核；保持 5V/3A 稳定电源 |
 
 ## 6. 与 AI 链路的关系
 
@@ -215,35 +221,29 @@ python app.py
   (a) 写 `/dev/shm` 给识别用，(b) 推给 MJPEG 服务。这样画面就是「模型看到的那一帧」，
   演示时可信度最高，也不会两个进程抢摄像头。
 
-### 6.1 加 `--detector yolo` 之后链路长什么样
+### 6.1 当前现场链路长什么样
 
 ```
-USB 摄像头 (MJPG 彩色)
-      │  capture_frames 线程：取帧 + 推 /stream（不限速）
+USB 摄像头 (MJPG 彩色，--wb-temp 4000 锁白平衡)
+      │  capture_frames 线程：取帧 + 推 /stream（24 fps，小帧缩放 0.75 / q60）
       ▼
-infer_loop 线程（按 --fps 消费最新帧）
+infer_loop 线程（按 --fps 1 消费最新帧，整轮计时限速）
       │
-      ├─ CatDetector (YOLOv8n 320, class_id=15)  ── 没猫 → 直接出 HUD，跳过下面两步
-      │        │ 有猫：取最高分框
+      ├─ CatDetector (yolov8n_320.onnx, class_id=15) ── 没猫 → 出 HUD，跳过下面
+      │        │ 有猫：取最高分框 → ROI 与 bbox 写入 /stats
       │        ▼
-      ├─ 按框裁出单只猫（外扩 8%）→ CatClassifier 猫/非猫
-      │        │ 判为猫
+      ├─ 按框裁 ROI → color_features.onnx GAP 1295 维 + 花色/颜色统计
+      │        │  gallery.match 比对 models/cat_gallery.json（7 只猫，3 帧均值建档）
       │        ▼
-      └─ EarNotchModel 剪耳判定 → /frame.jpg（HUD + 框）
+      ├─ color_best.onnx 花色 7 分类 + tnr_best.onnx 剪耳（--no-tta）辅助
+      │        ▼
+      └─ modules/history.py 记录到访（60s 同猫冷却）→ /history、/frame.jpg（HUD + 框）
 ```
 
-Pi 4B / 1GB 实测单帧耗时（2 线程、无并发负载）：
-
-| 环节 | 耗时 |
-|---|---|
-| YOLOv8n 320 FP32 | 494ms |
-| YOLOv8n 320 INT8 | 494ms（Pi4 CPU 没有明显 INT8 加速，只省内存：12.1MB → 3.2MB） |
-| 猫/非猫分类器 | 167ms |
-| 剪耳 convnext_tiny288 | **3140ms**（别在 Pi4 上用） |
-| 剪耳 resnet18_224 | 688ms |
-
-所以默认配置用 `--fps 1`：整条链路约 1.35s/帧，稳定在 0.7 FPS 左右。
-想更快就 `--earnotch off`（只看有没有猫）或降低 YOLO 输入尺寸。
+Pi 4B / 1GB 现场实测：YOLOv8n 320 检测约 0.30s/帧（640 版 1.14s/帧），
+16 张猫图召回 14 张（640 版 13 张）、无猫帧无误检；整轮推理限速到 1.0 fps，
+CPU 约 100%、节点温度 53~66°C、`throttled=0x0`。
+云端 `deepseek-flash` 复核默认关闭，不额外消耗 API。
 
 ## 7. 常见问题
 
@@ -272,9 +272,10 @@ Pi 4B / 1GB 实测单帧耗时（2 线程、无并发负载）：
 
 ### Q3. 树莓派直播几秒就卡住 / 服务反复重启
 
-先怀疑硬件：`vcgencmd get_throttled` 不是 `0x0` 就是欠压，换 5V/3A 电源并重插 CSI 排线。
-实测这台 Pi 就是这个症状（`0x50005`）：`rpicam-still` 正常，但持续出流几秒后 Unicam 超时。
-详见 [pi-kiosk-实测记录.md](./pi-kiosk-实测记录.md) 第 4 节。
+先怀疑硬件：`vcgencmd get_throttled` 不是 `0x0` 就是欠压，换 5V/3A 电源并重插摄像头。
+这台 Pi 早期用不稳电源时曾出现 `0x50005` 欠压节流（`rpicam-still` 正常，但持续出流几秒后 Unicam 超时），
+更换 5V/3A 稳定电源后已变为 `0x0`；历史排障过程见 [pi-kiosk-实测记录.md](./pi-kiosk-实测记录.md) 第 4 节。
+若仍卡顿，再检查是否因小帧推流未开启导致 Wi-Fi 带宽堆积（应使用 `--stream-fps 24 --stream-quality 60 --stream-scale 0.75`）。
 
 ### Q4. 徽标一直显示「启动中」
 

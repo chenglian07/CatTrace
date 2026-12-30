@@ -51,8 +51,8 @@ confidence / description / reason`，外带 `latency_ms / usage / used_refs`。
 
 - 后台 `cloud_loop` 独立线程，不占推理循环（云端 1~6s，本地 3s/帧，不能串在一起）
 - 结果写入 `STATE["cloud"]` → `/stats` 的 `cloud` 字段 → 网页「云端复核」胶囊 + 说明框 + 画面左下角一行字
-- 页面按钮「云端复核」/ `POST /cloud/analyze`：立即对当前猫 ROI 复核一次（同步返回）
-- 未启用时 `POST /cloud/analyze` 返回 503，`/stats` 的 `cloud` 为 `null`
+- 页面按钮「云端复核」/ `POST /cloud/analyze`（树莓派侧）；Flask 侧对应 `POST /api/cloud/analyze`
+- 未配置 `DEEPSEEK_API_KEY` 或树莓派未启用 `--cloud deepseek` 时，上述接口返回 503，`/stats` 的 `cloud` 为 `null`
 
 ## 4. 接入猫档案网页
 

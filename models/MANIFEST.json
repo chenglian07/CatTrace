@@ -29,7 +29,7 @@
           "input_size": 640,
           "size_mb": 12.26,
           "md5": "13dedf23b16f625a6c448cad52aef353",
-          "use": "cater 训练项目随附的 640 导出；输入尺寸由 CatDetector 从 ONNX 自动推断。实测 Pi4 约 2.39s/帧（320 int8 约 0.58s/帧），当前树莓派服务配置使用"
+          "use": "cater 训练项目随附的 640 导出；输入尺寸由 CatDetector 从 ONNX 自动推断。实测 Pi4 约 2.39s/帧（320 int8 约 0.58s/帧）；树莓派服务现默认使用 yolov8n_320，本变体仅作对照"
         }
       }
     },

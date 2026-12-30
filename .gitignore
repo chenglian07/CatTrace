@@ -81,3 +81,6 @@ train/runs/
 _analysis/
 pytest-cache-files-*/
 pt_base/
+
+# C 语言采集推流原型编译产物
+native/catstream

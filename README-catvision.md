@@ -168,8 +168,12 @@ python -m pipeline.runner --source synthetic:30 --mock-all --mock-intact  # 演�
 python -m pipeline.runner --source synthetic:30 --mock-all --mock-multi-cat-ratio 1.0  # 演多猫 → 不投粮
 python -m pipeline.runner --source csi://0 --fps 2 --db catvision.db --jsonl events.jsonl
 
-# 摄像头网页：实时画面 + 猫/非猫 + 剪耳（绝育）判定，浏览器打开 http://<Pi-IP>:8000/
-python scripts/pi_phone_demo.py --rotate 180 --port 8000 --stream-fps 8 --fps 2 --threads 1
+# 摄像头网页：实时画面 + YOLOv8n 检测 + 档案匹配 + 剪耳/花色 + 识别历史，浏览器打开 http://<Pi-IP>:8000/
+python scripts/pi_phone_demo.py --source usb --rotate 0 --port 8000 \
+  --fps 1 --stream-fps 24 --stream-quality 60 --stream-scale 0.75 --threads 2 \
+  --earnotch auto --earnotch-model models/tnr_best.onnx --no-tta \
+  --detector yolo --detector-model models/yolov8n_320.onnx \
+  --color-model models/color_best.onnx --gallery models/cat_gallery.json --wb-temp 4000
 bash scripts/setup_pi.sh                       # 树莓派一键部署
 bash scripts/install_pi_kiosk.sh               # 桌面图标：Chromium kiosk 全屏打开摄像头页面
 python scripts/record_frames.py --source csi://0 --fps 2 --seconds 300 --out datasets/raw/2026-10-22
